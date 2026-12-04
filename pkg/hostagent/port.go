@@ -6,6 +6,9 @@ package hostagent
 import (
 	"context"
 	"net"
+	"strings"
+	"sync"
+	"time"
 
 	"github.com/lima-vm/sshocker/pkg/ssh"
 	"github.com/sirupsen/logrus"
@@ -16,13 +19,18 @@ import (
 	"github.com/lima-vm/lima/v2/pkg/limayaml"
 )
 
+type forwardingPair struct {
+	local, remote string
+}
+
 type portForwarder struct {
-	sshConfig      *ssh.SSHConfig
-	sshAddressPort func() (string, int)
-	rules          []limatype.PortForward
-	ignore         bool
-	vmType         limatype.VMType
-	onEvent        func(*events.PortForwardEvent)
+	mu      sync.Mutex
+	pending map[forwardingPair]struct{}
+	forward func(context.Context, string, string, string) error
+	rules   []limatype.PortForward
+	ignore  bool
+	vmType  limatype.VMType
+	onEvent func(*events.PortForwardEvent)
 }
 
 const sshGuestPort = 22
@@ -51,12 +59,14 @@ func portForwardRules(instDir string, user limatype.User, param map[string]strin
 
 func newPortForwarder(sshConfig *ssh.SSHConfig, sshAddressPort func() (string, int), rules []limatype.PortForward, ignore bool, vmType limatype.VMType, onEvent func(*events.PortForwardEvent)) *portForwarder {
 	return &portForwarder{
-		sshConfig:      sshConfig,
-		sshAddressPort: sshAddressPort,
-		rules:          rules,
-		ignore:         ignore,
-		vmType:         vmType,
-		onEvent:        onEvent,
+		forward: func(ctx context.Context, local, remote, verb string) error {
+			address, port := sshAddressPort()
+			return forwardTCP(ctx, sshConfig, address, port, local, remote, verb)
+		},
+		rules:   rules,
+		ignore:  ignore,
+		vmType:  vmType,
+		onEvent: onEvent,
 	}
 }
 
@@ -116,13 +126,19 @@ func (pf *portForwarder) forwardingAddresses(guest *api.IPPort) (hostAddr, guest
 }
 
 func (pf *portForwarder) OnEvent(ctx context.Context, ev *api.Event) {
-	sshAddress, sshPort := pf.sshAddressPort()
+	pf.mu.Lock()
+	defer pf.mu.Unlock()
 	for _, f := range ev.RemovedLocalPorts {
 		if f.Protocol != "tcp" {
 			continue
 		}
 		local, remote := pf.forwardingAddresses(f)
 		if local == "" {
+			continue
+		}
+		pair := forwardingPair{local, remote}
+		if _, ok := pf.pending[pair]; ok {
+			delete(pf.pending, pair)
 			continue
 		}
 		logrus.Infof("Stopping forwarding TCP from %s to %s", remote, local)
@@ -132,7 +148,7 @@ func (pf *portForwarder) OnEvent(ctx context.Context, ev *api.Event) {
 			GuestAddr: remote,
 			HostAddr:  local,
 		})
-		if err := forwardTCP(ctx, pf.sshConfig, sshAddress, sshPort, local, remote, verbCancel); err != nil {
+		if err := pf.forward(ctx, local, remote, verbCancel); err != nil {
 			logrus.WithError(err).Warnf("failed to stop forwarding tcp port %d", f.Port)
 		}
 	}
@@ -159,8 +175,46 @@ func (pf *portForwarder) OnEvent(ctx context.Context, ev *api.Event) {
 			GuestAddr: remote,
 			HostAddr:  local,
 		})
-		if err := forwardTCP(ctx, pf.sshConfig, sshAddress, sshPort, local, remote, verbForward); err != nil {
-			logrus.WithError(err).Warnf("failed to set up forwarding tcp port %d (negligible if already forwarded)", f.Port)
+		if err := pf.forward(ctx, local, remote, verbForward); err != nil {
+			logrus.WithError(err).Warnf("failed to set up forwarding tcp port %d", f.Port)
+			// Socket forwarding can unlink the local path. Retry TCP binds only.
+			if strings.HasPrefix(local, "/") {
+				continue
+			}
+			if pf.pending == nil {
+				pf.pending = make(map[forwardingPair]struct{})
+				go pf.retryPending(ctx)
+			}
+			pf.pending[forwardingPair{local, remote}] = struct{}{}
+		}
+	}
+}
+
+// Retry on the host because releasing a host port does not produce a guest event.
+func (pf *portForwarder) retryPending(ctx context.Context) {
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+		case <-ticker.C:
+		}
+		pf.mu.Lock()
+		if ctx.Err() == nil {
+			for pair := range pf.pending {
+				if err := pf.forward(ctx, pair.local, pair.remote, verbForward); err == nil {
+					delete(pf.pending, pair)
+					logrus.Infof("Forwarding TCP from %s to %s after retry", pair.remote, pair.local)
+				}
+			}
+		}
+		done := ctx.Err() != nil || len(pf.pending) == 0
+		if done {
+			pf.pending = nil
+		}
+		pf.mu.Unlock()
+		if done {
+			return
 		}
 	}
 }

@@ -4,7 +4,11 @@
 package hostagent
 
 import (
+	"context"
+	"errors"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"gotest.tools/v3/assert"
 
@@ -34,5 +38,42 @@ func TestPortForwardRulesStillForwardOtherPorts(t *testing.T) {
 	for _, guestIP := range []string{"0.0.0.0", "127.0.0.1", "::1"} {
 		hostAddr, _ := pf.forwardingAddresses(&api.IPPort{Ip: guestIP, Port: 8080, Protocol: "tcp"})
 		assert.Equal(t, hostAddr, "127.0.0.1:8080", "guest %s:8080", guestIP)
+	}
+}
+
+func TestPortForwardRetry(t *testing.T) {
+	for _, remove := range []bool{false, true} {
+		name := "recover after collision"
+		if remove {
+			name = "stop after guest listener removal"
+		}
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				pf := testPortForwarder(60022)
+				port := &api.IPPort{Ip: "127.0.0.1", Port: 8080, Protocol: "tcp"}
+				var attempts []string
+				pf.forward = func(_ context.Context, _, _, verb string) error {
+					attempts = append(attempts, verb)
+					if len(attempts) == 1 {
+						return errors.New("host port is unavailable")
+					}
+					return nil
+				}
+				pf.OnEvent(ctx, &api.Event{AddedLocalPorts: []*api.IPPort{port}})
+				synctest.Wait()
+				if remove {
+					pf.OnEvent(ctx, &api.Event{RemovedLocalPorts: []*api.IPPort{port}})
+				}
+				time.Sleep(15 * time.Second)
+				synctest.Wait()
+				want := []string{verbForward, verbForward}
+				if remove {
+					want = want[:1]
+				}
+				assert.DeepEqual(t, attempts, want)
+			})
+		})
 	}
 }
